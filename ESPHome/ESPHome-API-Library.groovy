@@ -29,7 +29,7 @@ library(
         importUrl: 'https://raw.githubusercontent.com/bradsjm/hubitat-drivers/main/ESPHome/ESPHome-API-Library.groovy'
 )
 
-@Field static final String API_HELPER_VERSION = '1.3.4'
+@Field static final String API_HELPER_VERSION = '1.3.5'
 
 import groovy.transform.CompileStatic
 import groovy.transform.Field
@@ -52,6 +52,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 @Field static final int CLIENT_API_VERSION_MINOR = 14
 @Field static final int SEND_RETRY_COUNT = 5
 @Field static final int SEND_RETRY_SECONDS = 5
+@Field static final int CONNECT_TIMEOUT_MS = 5000
 @Field static final int MAX_RECONNECT_SECONDS = 60
 @Field static final String NETWORK_ATTRIBUTE = 'networkStatus' // Device attribute
 
@@ -71,7 +72,8 @@ void openSocket() {
         espReceiveBuffer.remove(device.id) // FIX-1: clear stale buffer before connect
         try {
             setNetworkStatus('connecting', "host ${settings.ipAddress}:${API_PORT_NUMBER}")
-            interfaces.rawSocket.connect(settings.ipAddress, API_PORT_NUMBER, byteInterface: true)
+            interfaces.rawSocket.connect(settings.ipAddress, API_PORT_NUMBER,
+                byteInterface: true, timeout: CONNECT_TIMEOUT_MS)
             runInMillis(250, 'espHomeHelloRequest')
             return
         } catch (e) {
@@ -81,13 +83,13 @@ void openSocket() {
     scheduleConnect()
 }
 
-void closeSocket(String reason) {
+void closeSocket(String reason, boolean notifyDevice = true) {
     unschedule('healthCheck')
     unschedule('sendMessageQueue')
     espReceiveBuffer.remove(device.id)
     // FIX-19: WARN — every caller of closeSocket() is a lost or dropped connection
     log.warn "ESPHome closing socket to ${settings.ipAddress}:${API_PORT_NUMBER}: ${reason}"
-    if (!isOffline()) {
+    if (notifyDevice && !isOffline()) {
         sendMessage(MSG_DISCONNECT_REQUEST)
     }
     setNetworkStatus('offline', reason)
@@ -146,8 +148,15 @@ void espHomeCoverCommand(Map tags) {
     ], MSG_COVER_STATE_RESPONSE)
 }
 
-void espHomeDisconnectRequest() {
-    closeSocket('requested by device')
+// FIX-20: acknowledge with DisconnectResponse, as the protocol requires, instead of answering the
+// device's DisconnectRequest with one of our own. ESPHome 2026.7+ may also say why (field 1).
+void espHomeDisconnectRequest(Map tags = [:]) {
+    String reason = 'requested by device'
+    if (getIntTag(tags, 1) == DISCONNECT_REASON_PROVISIONING_CLOSED) {
+        reason = 'device provisioning window has closed - power-cycle the device to reopen it'
+    }
+    sendMessage(MSG_DISCONNECT_RESPONSE)
+    closeSocket(reason, false)
     state.reconnectDelay = MAX_RECONNECT_SECONDS
     scheduleConnect()
 }
@@ -354,13 +363,13 @@ void parse(String hexString) {
 //         Plaintext-only devices (the vast majority) are completely unaffected.
 private void handleNoiseProtocolDetected() {
     log.error(
-        'ESPHome Noise protocol (api_encryption:) detected on ' + settings.ipAddress + '\n' +
+        'ESPHome API encryption (Noise protocol) detected on ' + settings.ipAddress + '\n' +
         '  ► This driver does NOT support encrypted connections.\n' +
-        '  ► FIX: remove the api_encryption: section from your ESPHome YAML and re-flash the device.\n' +
+        '  ► FIX: remove the encryption: key from the api: section of your ESPHome YAML and re-flash the device.\n' +
         '  ► Reconnect attempts will slow to every ' + MAX_RECONNECT_SECONDS + ' seconds.'
     )
     state.noiseDetected = true
-    closeSocket('Noise protocol not supported — remove api_encryption: from ESPHome YAML')
+    closeSocket('Noise protocol not supported — remove encryption: from api: in the ESPHome YAML')
     state.reconnectDelay = MAX_RECONNECT_SECONDS
     scheduleConnect()
 }
@@ -594,7 +603,8 @@ private static Map espHomeSirenState(Map<Integer, List> tags) {
 private static Map espHomeSwitchState(Map<Integer, List> tags, boolean isDigital) {
     return [
         type: 'state', platform: 'switch', isDigital: isDigital,
-        key: getLongTag(tags, 1), state: getBooleanTag(tags, 2)
+        key: getLongTag(tags, 1), state: getBooleanTag(tags, 2),
+        hasState: getBooleanTag(tags, 4, true) // FIX-21: field 4 here, 3 is device_id
     ]
 }
 
@@ -619,7 +629,7 @@ private static Map espHomeTextSensorState(Map<Integer, List> tags) {
 //   1=key  2=mode  3=current_temperature  4=target_temperature
 //   5=target_temperature_low  6=target_temperature_high  8=action
 //   9=fan_mode  10=swing_mode  11=custom_fan_mode  12=preset
-//   13=custom_preset  14=current_humidity  15=target_humidity
+//   13=custom_preset  14=current_humidity  15=target_humidity  17=missing_state
 @CompileStatic
 private static Map espHomeClimateState(Map<Integer, List> tags) {
     return [
@@ -637,7 +647,8 @@ private static Map espHomeClimateState(Map<Integer, List> tags) {
         preset: getIntTag(tags, 12),
         customPreset: getStringTag(tags, 13),
         currentHumidity: getFloatTag(tags, 14),
-        targetHumidity: getFloatTag(tags, 15)
+        targetHumidity: getFloatTag(tags, 15),
+        hasState: getBooleanTag(tags, 17, true) // FIX-21
     ]
 }
 
@@ -862,7 +873,7 @@ private void parseMessage(ByteArrayInputStream stream, long length) {
 
     switch (msgType) {
         case MSG_DISCONNECT_REQUEST:
-            espHomeDisconnectRequest(); break
+            espHomeDisconnectRequest(tags); break
         case MSG_PING_REQUEST:
             sendMessage(MSG_PING_RESPONSE); break
         // FIX-13: completes FIX-6. ESPHome 2025.10-2025.12 built with USE_API_PASSWORD still
@@ -948,7 +959,6 @@ private void parseMessage(ByteArrayInputStream stream, long length) {
                 logWarning "ESPHome received unhandled message type ${msgType} with ${tags}"
             }
     }
-    espHomeSchedulePing()
 }
 
 // =============================================================================
@@ -1089,6 +1099,7 @@ private void espHomeHelloResponse(Map tags) {
     // can branch on API version for the ConnectResponse stall fix
     state.apiVersionMajor = getIntTag(tags, 1)
     state.apiVersionMinor = getIntTag(tags, 2)
+    state.remove('noiseDetected') // FIX-22: a plaintext reply means encryption is no longer on
 
     if (getIntTag(tags, 1) > 1) {
         log.error 'ESPHome API version > 1 not supported - disconnecting'
@@ -1208,7 +1219,6 @@ private ByteArrayOutputStream getReceiveBuffer() {
 
 /* groovylint-disable-next-line UnusedPrivateMethod */
 private void healthCheck() {
-    // FIX-18: gate behind logEnable — runs every PING_INTERVAL_SECONDS
     if (logEnable) { log.debug "ESPHome healthCheck: online=${!isOffline()} queueEmpty=${getSendQueue().isEmpty()}" }
     if (device.isDisabled()) {
         state.reconnectDelay = MAX_RECONNECT_SECONDS
@@ -1216,9 +1226,14 @@ private void healthCheck() {
         scheduleConnect()
         return
     }
-    if (!isOffline() && getSendQueue().isEmpty()) {
-        if (logEnable) { log.debug 'ESPHome sending keepalive ping' } // FIX-18
-        espHomePingRequest()
+    if (!isOffline()) {
+        if (getSendQueue().isEmpty()) {
+            if (logEnable) { log.debug 'ESPHome sending keepalive ping' } // FIX-18
+            espHomePingRequest()
+        } else {
+            // Retry so a pending command cannot consume the last health check.
+            runIn(SEND_RETRY_SECONDS, 'healthCheck')
+        }
     }
 }
 
@@ -1305,9 +1320,7 @@ private void setNetworkStatus(String status, String reason = '') {
     boolean changed = state.networkStatus != status
     state.networkStatus = status
     sendEvent([ name: NETWORK_ATTRIBUTE, value: status, descriptionText: descriptionText ])
-    // FIX-19: currentValue reflects the event once dispatched, so a null here means the
-    // driver never declared the attribute. Say so once rather than degrading silently.
-    if (device.currentValue(NETWORK_ATTRIBUTE) == null) {
+    if (!device.hasAttribute(NETWORK_ATTRIBUTE)) {
         if (!state.networkAttributeMissing) {
             state.networkAttributeMissing = true
             log.warn "ESPHome ${device} does not declare the '${NETWORK_ATTRIBUTE}' attribute so " +
@@ -1568,6 +1581,10 @@ private static String formatMacAddress(Long macAddress) {
 // ESPHome Protobuf Enumerations
 // https://github.com/esphome/aioesphomeapi/blob/main/aioesphomeapi/api.proto
 // =============================================================================
+
+// DisconnectRequest reason
+@Field static final int DISCONNECT_REASON_UNSPECIFIED         = 0
+@Field static final int DISCONNECT_REASON_PROVISIONING_CLOSED = 1
 
 // Message type numbers
 @Field static final int MSG_HELLO_REQUEST                 = 1
