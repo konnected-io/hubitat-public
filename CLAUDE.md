@@ -58,11 +58,15 @@ The library owns these `state` keys: `reconnectDelay`, `requireRefresh`, `servic
 
 ## Known constraints
 
+- **Entity keys are not stable across firmware.** ESPHome 2026.12 ([esphome#23400](https://github.com/esphome/esphome/pull/23400)) changed them from `fnv1(object_id)` to `fnv1(name)`, so this contradicts the older note under fix 5 that the key "never changed". Drivers must not use the key as a persistent identity (child DNI, saved preference): match on platform plus name/`objectId` and re-learn the key. See konnected-hubitat #16/#17.
+- **Declaring API 1.14 is still right** (checked through 2026.12.2, which speaks 1.20). The only device behavior gated on a higher client version is serial proxy and infrared/RF replies, which we don't use.
+- **Plaintext on keyless `encryption:` builds** is marked "remove after 2027.2.0" in the `api` component. Bare `api:` builds, including Konnected's stock firmware, are not affected.
+
 - **No encryption.** Frames starting with `0x01` (Noise) trigger `handleNoiseProtocolDetected()`, which logs an error with fix instructions, closes the socket, and throttles reconnects to `MAX_RECONNECT_SECONDS`. ESPHome YAML must use `api:` without an `encryption:` key.
 - **No mDNS on Hubitat** — the IP address must be hardcoded (or DNS-resolvable).
 - API major version > 1 is refused at handshake.
 - `MSG_SUBSCRIBE_HA_STATES_REQUEST` and a few others are declared but marked `// TODO` and unimplemented. Climate *is* implemented as of v1.3.
-- `PING_INTERVAL_SECONDS = 60`, deliberately. Hubitat's raw socket layer drops idle TCP connections at ~120s; the ping is scheduled at `interval + rand(interval/2)`, so anything above ~80 risks firing after the socket is already dead. Don't raise it.
+- `PING_INTERVAL_SECONDS = 60`, deliberately. Hubitat's raw socket layer drops idle TCP connections at ~120s; the ping is scheduled at `interval - rand(interval/2)`, i.e. 31–60s. Don't raise it: the margin covers retries before the socket is dropped.
 
 ## Fork state vs upstream
 
